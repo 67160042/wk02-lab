@@ -1,0 +1,260 @@
+package project;
+import java.util.*;
+import java.util.List;
+import java.util.regex.Pattern;
+
+// ---------------- CONFIG ----------------
+class Config {
+    static final Pattern SPLIT = Pattern.compile("\\W+");
+    static String normalize(String s) { return s.toLowerCase(Locale.ROOT).trim(); }
+}
+
+// ---------------- TRIE ----------------
+class TrieNode {
+    Map<Character, TrieNode> children = new HashMap<>();
+    boolean end = false;
+}
+class Trie {
+    private final TrieNode root = new TrieNode();
+    public void insert(String word) {
+        TrieNode node = root;
+        for (char c : word.toCharArray()) {
+            node = node.children.computeIfAbsent(c, k -> new TrieNode());
+        }
+        node.end = true;
+    }
+    public List<String> suggest(String prefix) {
+        List<String> out = new ArrayList<>();
+        if (prefix == null || prefix.isEmpty()) return out;
+        TrieNode node = root;
+        for (char c : prefix.toCharArray()) {
+            node = node.children.get(c);
+            if (node == null) return out;
+        }
+        collect(node, new StringBuilder(prefix), out);
+        return out;
+    }
+    private void collect(TrieNode node, StringBuilder sb, List<String> out) {
+        if (node.end) out.add(sb.toString());
+        for (var e : node.children.entrySet()) {
+            sb.append(e.getKey());
+            collect(e.getValue(), sb, out);
+            sb.deleteCharAt(sb.length() - 1);
+        }
+    }
+}
+
+// ---------------- INDEX ----------------
+class Index {
+    Map<String, Map<String, List<Integer>>> inverted = new HashMap<>();
+    Map<String, Map<String, Integer>> tf = new HashMap<>();
+    Set<String> docs = new LinkedHashSet<>();
+    Trie trie = new Trie();
+
+    Map<String, String> docTitle = new HashMap<>();
+    Map<String, String> docArtist = new HashMap<>();
+
+    void addDoc(String doc, String title, String artist){
+        docs.add(doc);
+        docTitle.put(doc, title);
+        docArtist.put(doc, artist);
+
+        String text = title + " " + artist;
+        String[] tokens = Config.SPLIT.split(Config.normalize(text));
+        Map<String,Integer> tfMap = new HashMap<>();
+        for (int i=0;i<tokens.length;i++) {
+            String term = tokens[i];
+            if (term.isEmpty()) continue;
+            trie.insert(term);
+            tfMap.put(term, tfMap.getOrDefault(term,0)+1);
+            inverted.computeIfAbsent(term,k->new HashMap<>())
+                    .computeIfAbsent(doc,k->new ArrayList<>()).add(i);
+        }
+        tf.put(doc, tfMap);
+    }
+
+    double idf(String term) {
+        int df = inverted.getOrDefault(term, Map.of()).size();
+        if (df==0) return 0;
+        return Math.log((double)docs.size()/df);
+    }
+}
+
+// ---------------- SEARCH ----------------
+class SearchEngine {
+    Index index;
+    SearchEngine(Index idx){this.index=idx;}
+
+    List<String> search(String mode, String... terms){
+        Set<String> res = new HashSet<>();
+        switch(mode){
+            case "All":
+                res.addAll(index.docs);
+                break;
+            case "Title":
+                for(String d:index.docs){
+                    String title = index.docTitle.get(d).toLowerCase(Locale.ROOT);
+                    boolean has = true;
+                    for(String t:terms) if(!title.contains(t.toLowerCase(Locale.ROOT))) has=false;
+                    if(has) res.add(d);
+                }
+                return rank(res, terms);
+            case "Artist":
+                for(String d:index.docs){
+                    String artist = index.docArtist.get(d).toLowerCase(Locale.ROOT);
+                    boolean has = true;
+                    for(String t:terms) if(!artist.contains(t.toLowerCase(Locale.ROOT))) has=false;
+                    if(has) res.add(d);
+                }
+                return rank(res, terms);
+        }
+        return rank(res, terms);
+    }
+
+    private List<String> rank(Collection<String> docs,String...terms){
+        Map<String,Double> scores=new HashMap<>();
+        for(String d:docs){
+            double s=0;
+            for(String t:terms){
+                int tf=index.tf.get(d).getOrDefault(Config.normalize(t),0);
+                s+=tf*index.idf(Config.normalize(t));
+            }
+            scores.put(d,s);
+        }
+        List<String> sorted=new ArrayList<>(docs);
+        sorted.sort((a,b)->Double.compare(scores.getOrDefault(b,0.0),scores.getOrDefault(a,0.0)));
+        return sorted;
+    }
+}
+
+// ---------------- GUI ----------------
+public class ModernSearchEngineGUI {
+    Index index=new Index();
+    SearchEngine engine=new SearchEngine(index);
+
+    void start(){
+        try { UIManager.setLookAndFeel("com.formdev.flatlaf.FlatLightLaf"); } catch(Exception ignored){}
+
+        JFrame f=new JFrame("🎵 Modern Mini Search Engine");
+        f.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        f.setSize(900,600);
+
+        Font font = new Font("Segoe UI", Font.PLAIN, 16);
+
+        JTextField searchField=new JTextField();
+        searchField.setFont(font);
+        JButton searchBtn = new JButton("🔍 Search ");
+        JTextPane resultPane=new JTextPane();
+        resultPane.setEditable(false);
+        resultPane.setFont(new Font("Consolas", Font.PLAIN, 14));
+        resultPane.setBackground(new Color(245,245,250));
+
+        String[] modes = {"All","Title","Artist"};
+        JComboBox<String> searchMode = new JComboBox<>(modes);
+        searchMode.setFont(font);
+
+        // Radio buttons AND/OR
+        JRadioButton andBtn=new JRadioButton("AND", true);
+        JRadioButton orBtn=new JRadioButton("OR");
+        andBtn.setFont(font); orBtn.setFont(font);
+        ButtonGroup group=new ButtonGroup();
+        group.add(andBtn); group.add(orBtn);
+
+        JPanel modePanel=new JPanel(new FlowLayout(FlowLayout.LEFT));
+        modePanel.add(new JLabel("Mode:")); modePanel.add(andBtn); modePanel.add(orBtn); modePanel.add(searchMode);
+
+        DefaultListModel<String> suggModel=new DefaultListModel<>();
+        JList<String> suggList=new JList<>(suggModel);
+        suggList.setFont(font);
+        suggList.setBackground(new Color(250,250,255));
+
+        JPanel top=new JPanel();
+        top.setLayout(new BoxLayout(top, BoxLayout.Y_AXIS));
+        top.setBorder(BorderFactory.createEmptyBorder(10,10,10,10));
+        searchField.putClientProperty("JTextField.placeholderText","Type keywords...");
+        JPanel searchPanel = new JPanel(new BorderLayout(10,10));
+        searchPanel.add(searchField,BorderLayout.CENTER);
+        searchPanel.add(searchBtn,BorderLayout.EAST);
+        top.add(searchPanel);
+        top.add(modePanel);
+
+        JSplitPane split=new JSplitPane(JSplitPane.VERTICAL_SPLIT,
+                wrap("✨ Suggestions", new JScrollPane(suggList)),
+                wrap("📄 Results", new JScrollPane(resultPane)));
+        split.setDividerLocation(180);
+
+        f.add(top,BorderLayout.NORTH);
+        f.add(split,BorderLayout.CENTER);
+
+        // Autocomplete
+        searchField.getDocument().addDocumentListener(new DocumentListener(){
+            void update(){
+                suggModel.clear();
+                String txt=Config.normalize(searchField.getText());
+                if(txt.isEmpty()) return;
+                for(String s:index.trie.suggest(txt)) suggModel.addElement(s);
+            }
+            public void insertUpdate(DocumentEvent e){update();}
+            public void removeUpdate(DocumentEvent e){update();}
+            public void changedUpdate(DocumentEvent e){update();}
+        });
+
+        suggList.addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) {
+                String selected = suggList.getSelectedValue();
+                if (selected != null) searchField.setText(selected);
+            }
+        });
+
+        searchBtn.addActionListener(e->{
+            String[] terms=searchField.getText().split("\\s+");
+            String modeStr = (String) searchMode.getSelectedItem();
+            List<String> results = engine.search(modeStr, terms);
+            showResults(resultPane, results, searchField.getText());
+        });
+
+        f.setVisible(true);
+    }
+
+    private static JPanel wrap(String title,JComponent comp){
+        JPanel p=new JPanel(new BorderLayout());
+        p.setBorder(BorderFactory.createTitledBorder(title));
+        p.add(comp,BorderLayout.CENTER);
+        return p;
+    }
+
+    void showResults(JTextPane pane,List<String> results,String query){
+        pane.setText("");
+        if(results.isEmpty()) {
+            pane.setText("No results.\n");
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for(String r:results) sb.append("🎶 ").append(r).append("\n");
+            pane.setText(sb.toString());
+            if(query != null && !query.isBlank()) highlight(pane, query);
+        }
+    }
+
+    void highlight(JTextPane textPane, String keyword) {
+        try {
+            Highlighter highlighter = textPane.getHighlighter();
+            highlighter.removeAllHighlights();
+            String text = textPane.getText().toLowerCase(Locale.ROOT);
+            String word = keyword.toLowerCase(Locale.ROOT);
+
+            int index = text.indexOf(word);
+            while (index >= 0) {
+                int end = index + word.length();
+                highlighter.addHighlight(index, end,
+                        new DefaultHighlighter.DefaultHighlightPainter(Color.YELLOW));
+                index = text.indexOf(word, end);
+            }
+        } catch (Exception ex) { ex.printStackTrace(); }
+    }
+    void addSongs(){
+        index.addDoc("Song01","Love Story Forever and Ever","Unknown Artist");
+        index.addDoc("Song02","Love Me Like You Do","Ellie Goulding");
+        index.addDoc("Song03","Story Of My Life","One Direction");
+        index.addDoc("Song04","Lovely Day Love Again","Unknown Artist");
+        index.addDoc("Song05","Shape of You","Ed Sheeran");
+        index.addDoc("Song06","Thinking
